@@ -1,0 +1,230 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isUser(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-\\.\\@\\:]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Super Admin: Contrôle absolu sur l'application (barryhalfi6@gmail.com)
+    function isSuperAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'barryhalfi6@gmail.com' ||
+        request.auth.token.email == 'BARRYHALFI6@GMAIL.COM' ||
+        (request.auth.token.email != null && request.auth.token.email.matches('(?i)^barryhalfi6@gmail\\.com$')) ||
+        request.auth.uid == 'barryhalfi6'
+      );
+    }
+
+    // Admin: Administrateurs désignés ou Super Administrateur
+    function isAdmin() {
+      return isSuperAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['admin', 'super_admin'])
+      );
+    }
+
+    // 1. Users Collection
+    // RÈGLE D'UNICITÉ ET RBAC : Aucun utilisateur ne peut s'attribuer lui-même le rôle administrateur.
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isSignedIn();
+      
+      // Création : un utilisateur ne peut pas se créer avec un rôle admin ou avec un badge
+      allow create: if isUser(userId) && isValidId(userId) && incoming().uid == request.auth.uid && (
+        isSuperAdmin() || (
+          (!('role' in incoming()) || incoming().role == 'student' || incoming().role == 'teacher') &&
+          (!('hasBlueBadge' in incoming()) || incoming().hasBlueBadge == false) &&
+          (!('hasGreenBadge' in incoming()) || incoming().hasGreenBadge == false) &&
+          (!('isSuspended' in incoming()) || incoming().isSuspended == false)
+        )
+      );
+
+      // Mise à jour : les utilisateurs standard ne peuvent pas modifier les champs d'autorité
+      allow update: if isValidId(userId) && isSignedIn() && (
+        isAdmin() ||
+        (
+          isUser(userId) && incoming().uid == existing().uid &&
+          !incoming().diff(existing()).affectedKeys().hasAny(['role', 'isSuspended', 'hasBlueBadge', 'hasGreenBadge'])
+        ) ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['followersCount', 'followingCount', 'friendsCount']))
+      );
+
+      allow delete: if isSignedIn() && isValidId(userId) && (isUser(userId) || isSuperAdmin());
+
+      // Abonnés (Followers)
+      match /followers/{followerId} {
+        allow get, list: if isSignedIn();
+        allow create, delete: if isSignedIn() && request.auth.uid == followerId;
+      }
+
+      // Abonnements (Following)
+      match /following/{followedId} {
+        allow get, list: if isSignedIn();
+        allow create, delete: if isSignedIn() && request.auth.uid == userId;
+      }
+
+      // Carnet de stage subcollection
+      match /stages/{stageId} {
+        allow get, list: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+        allow create, update, delete: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      }
+    }
+
+    // 2. Posts Collection
+    // Seul l'administrateur peut publier au nom du bot IA ('isseg-ia-bot')
+    match /posts/{postId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && (
+        (incoming().authorId == request.auth.uid) ||
+        (incoming().authorId == 'isseg-ia-bot' && isAdmin())
+      );
+      allow update: if isSignedIn() && (
+        resource.data.authorId == request.auth.uid ||
+        incoming().diff(existing()).affectedKeys().hasOnly(['likes', 'commentsCount', 'resolvedAnswerId', 'poll']) ||
+        isAdmin()
+      );
+      allow delete: if isSignedIn() && (
+        resource.data.authorId == request.auth.uid ||
+        isAdmin()
+      );
+
+      // Comments subcollection
+      match /comments/{commentId} {
+        allow get, list: if isSignedIn();
+        allow create: if isSignedIn() && incoming().authorId == request.auth.uid;
+        allow update: if isSignedIn() && (resource.data.authorId == request.auth.uid || isAdmin());
+        allow delete: if isSignedIn() && (resource.data.authorId == request.auth.uid || isAdmin());
+      }
+    }
+
+    // 3. Study Groups
+    match /groups/{groupId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(groupId) && incoming().creatorId == request.auth.uid;
+      allow update: if isSignedIn() && isValidId(groupId) && (
+        (existing().creatorId == request.auth.uid) ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['members'])) ||
+        isAdmin()
+      );
+      allow delete: if isSignedIn() && isValidId(groupId) && (existing().creatorId == request.auth.uid || isAdmin());
+
+      // Group Messages
+      match /messages/{messageId} {
+        allow get, list: if isSignedIn() && isValidId(groupId);
+        allow create: if isSignedIn() && isValidId(groupId) && isValidId(messageId) && incoming().authorId == request.auth.uid;
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(messageId) && (existing().authorId == request.auth.uid || isAdmin());
+      }
+    }
+
+    // 4. Conversations & Direct Messages
+    match /conversations/{conversationId} {
+      allow get: if isSignedIn() && isValidId(conversationId) && (resource == null || (request.auth.uid in resource.data.participants));
+      allow list: if isSignedIn() && (request.auth.uid in resource.data.participants);
+      allow create: if isSignedIn() && isValidId(conversationId) && (request.auth.uid in incoming().participants);
+      allow update: if isSignedIn() && isValidId(conversationId) && (request.auth.uid in existing().participants);
+      allow delete: if isSignedIn() && isValidId(conversationId) && (request.auth.uid in existing().participants || isAdmin());
+
+      match /messages/{messageId} {
+        allow get, list: if isSignedIn() && isValidId(conversationId);
+        allow create: if isSignedIn() && isValidId(conversationId) && isValidId(messageId) && incoming().senderId == request.auth.uid;
+        allow delete: if isSignedIn() && isValidId(conversationId) && isValidId(messageId) && (existing().senderId == request.auth.uid || isAdmin());
+      }
+    }
+
+    // 5. Course Documents & Academic Resources
+    match /documents/{documentId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(documentId) && incoming().authorId == request.auth.uid;
+      allow update, delete: if isSignedIn() && isValidId(documentId) && (resource.data.authorId == request.auth.uid || isAdmin());
+    }
+
+    // 6. User Notifications
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn() && isValidId(notificationId) && resource.data.userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(notificationId);
+      allow update, delete: if isSignedIn() && isValidId(notificationId) && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // 7. Stories Ephemeres (16 heures)
+    match /stories/{storyId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(storyId) && incoming().authorId == request.auth.uid;
+      allow update: if isSignedIn() && isValidId(storyId);
+      allow delete: if isSignedIn() && isValidId(storyId) && (
+        existing().authorId == request.auth.uid ||
+        isAdmin()
+      );
+    }
+
+    // 8. Atelier de Validation IA : STRICTEMENT RÉSERVÉ À L'ADMINISTRATION
+    match /ai_drafts/{draftId} {
+      allow list: if isAdmin();
+      allow get, create, update, delete: if isAdmin() && isValidId(draftId);
+    }
+
+    // 9. Friendships & Demandes d'amis par acceptation mutuelle
+    match /friendships/{friendshipId} {
+      allow get: if isSignedIn() && isValidId(friendshipId) && (resource == null || (request.auth.uid in resource.data.users));
+      allow list: if isSignedIn() && (request.auth.uid in resource.data.users);
+      allow create: if isSignedIn() && isValidId(friendshipId) && (request.auth.uid in incoming().users);
+      allow update: if isSignedIn() && isValidId(friendshipId) && (request.auth.uid in existing().users);
+      allow delete: if isSignedIn() && isValidId(friendshipId) && (request.auth.uid in existing().users);
+    }
+
+    // 10. Index des matricules pour connexion multi-appareils (lecture ciblée par document exact)
+    match /matricule_index/{matriculeDoc} {
+      allow get: if isValidId(matriculeDoc);
+      allow list: if false; // Empêche l'énumération globale des matricules
+      allow create: if isSignedIn() && isValidId(matriculeDoc) && incoming().uid == request.auth.uid;
+      allow update: if isSignedIn() && isValidId(matriculeDoc) && (resource.data.uid == request.auth.uid || isAdmin());
+      allow delete: if isSignedIn() && isValidId(matriculeDoc) && (resource.data.uid == request.auth.uid || isAdmin());
+    }
+
+    // 11. Tickets d'aide & signalements
+    match /help_requests/{requestId} {
+      allow create: if isSignedIn() && isValidId(requestId) && incoming().userId == request.auth.uid;
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow get: if isSignedIn() && isValidId(requestId) && (resource.data.userId == request.auth.uid || isAdmin());
+      allow update, delete: if isAdmin() && isValidId(requestId);
+    }
+
+    // 12. Journal d'audit et activités importantes
+    match /activity_logs/{logId} {
+      allow create: if isSignedIn() && isValidId(logId);
+      allow get, list: if isAdmin();
+      allow update, delete: if isSuperAdmin();
+    }
+
+    // 13. Paramètres globaux de l'application (Synchronisation multi-appareils)
+    match /app_settings/{settingId} {
+      allow get: if true;
+      allow list: if isSignedIn();
+      allow write: if isAdmin();
+    }
+  }
+}
